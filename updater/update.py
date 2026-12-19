@@ -27,6 +27,8 @@ PDF_URL = 'https://registrar.nu.edu.kz/registrar_downloads/json?method=printDocu
 DAY = {'M': 0, 'T': 1, 'W': 2, 'R': 3, 'F': 4, 'S': 5}
 MAX_BAD_ROWS = 0.02    # refuse when more than 2% of course rows are unreadable
 MIN_KEEP = 0.8         # refuse when fewer than 80% of the live sections would remain
+KEEP_DAYS = 14         # schedule changes stay in the "What changed" list this long
+MAX_CHANGES = 300      # and the list holds at most this many
 UA = 'nu-planner-updater'
 
 
@@ -45,21 +47,47 @@ def http(url, data=None, headers=None, timeout=90):
 
 
 # ---------- 1. the PDF ----------
+# The download link answers browsers, not scripts: act like one. Visit the site first (for its cookies),
+# then ask for the PDF with browser headers and the site as the referring page.
+SITE = 'https://registrar.nu.edu.kz/'
+BROWSER = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9,ru;q=0.8',
+}
+
+
 def get_pdf(term_id, pdf_file=None):
     """the PDF as a file-like object"""
     if pdf_file:
         return open(pdf_file, 'rb')
+    import http.cookiejar
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
     last = None
     for attempt in range(3):
         try:
-            status, body = http(PDF_URL.format(term_id), timeout=120)
+            try:
+                with opener.open(urllib.request.Request(SITE, headers=BROWSER), timeout=60) as r:
+                    r.read()
+            except Exception as e:
+                log(f'Visiting the site first failed: {e}')
+            req = urllib.request.Request(PDF_URL.format(term_id), headers={**BROWSER, 'Referer': SITE})
+            with opener.open(req, timeout=120) as r:
+                body = r.read()
             if body[:5] == b'%PDF-':
                 log(f'PDF downloaded: {len(body) // 1024} KB')
                 return io.BytesIO(body)
-            last = f'not a PDF: {body[:120]!r}'
+            last = f'not a PDF: {body[:300]!r}'
+        except urllib.error.HTTPError as e:
+            # show what the server said: it tells whether this is a block, a missing session or an outage
+            msg = e.read()[:500].decode('utf-8', 'replace').replace('\n', ' ')
+            last = f'HTTP {e.code}: {msg}'
         except Exception as e:
             last = e
         log(f'Download attempt {attempt + 1} failed: {last}')
+        if attempt < 2:
+            import time
+            time.sleep(10)
     raise UpdateError(f'Could not download the schedule PDF ({last})')
 
 
@@ -187,6 +215,60 @@ class Builder:
         return {'p': P, 's': S}
 
 
+def changes(live, data, at):
+    """What changed for students since the live data, merged into the live list ("ch"), newest first.
+    One entry: [time, code, section, kind, before, after], kind one of
+      time  the days or times changed (before/after: meetings [[days], start, end, room])
+      room  same times, another room (before/after: room names)
+      prof  other professors (before/after: names)
+      new   a new section (after: its meetings)
+      gone  the section is no longer in the schedule (before: its meetings)
+    Seat numbers are not listed: they change all the time. A change that is undone drops out of the list."""
+    if not live:
+        return []
+    def view(s, P):
+        return {'t': [[m[0], m[1], m[2]] for m in s[12]], 'r': sorted({m[3] for m in s[12] if m[3]}),
+                'p': sorted(P[i] for i in s[11]), 'm': s[12]}
+    key = lambda s: (s[2], s[3], s[7], s[8])
+    old = {key(s): view(s, live['p']) for s in live['s']}
+    new = {key(s): view(s, data['p']) for s in data['s']}
+    found = []
+    for k in new.keys() - old.keys():
+        found.append([k[0], k[1], 'new', None, new[k]['m']])
+    for k in old.keys() - new.keys():
+        found.append([k[0], k[1], 'gone', old[k]['m'], None])
+    for k in new.keys() & old.keys():
+        a, b = old[k], new[k]
+        if a['t'] != b['t']:
+            found.append([k[0], k[1], 'time', a['m'], b['m']])
+        elif a['r'] != b['r']:
+            found.append([k[0], k[1], 'room', ', '.join(a['r']), ', '.join(b['r'])])
+        if [n.lower() for n in a['p']] != [n.lower() for n in b['p']]:
+            found.append([k[0], k[1], 'prof', a['p'], b['p']])
+    cutoff = datetime.datetime.fromisoformat(at.replace('Z', '+00:00')) - datetime.timedelta(days=KEEP_DAYS)
+    keep = [c for c in live.get('ch') or []
+            if isinstance(c, list) and len(c) == 6 and datetime.datetime.fromisoformat(c[0].replace('Z', '+00:00')) >= cutoff]
+    out = []
+    for code, sec, kind, before, after in sorted(found, key=lambda c: (c[0], c[1], c[2])):
+        # the same thing changed again: one entry from the first "before" to the latest "after"
+        prev = next((c for c in keep if c[1] == code and c[2] == sec and c[3] == kind), None)
+        if prev:
+            keep.remove(prev)
+            if kind not in ('new', 'gone'):
+                before = prev[4]
+            if before == after:
+                continue
+        # a section that came back (or one that was added and is gone again): both entries drop out
+        undo = {'new': 'gone', 'gone': 'new'}.get(kind)
+        back = next((c for c in keep if c[1] == code and c[2] == sec and c[3] == undo), None) if undo else None
+        if back:
+            keep.remove(back)
+            if (back[4] if undo == 'gone' else back[5]) == (after if kind == 'new' else before):
+                continue
+        out.append([at, code, sec, kind, before, after])
+    return (out + keep)[:MAX_CHANGES]
+
+
 def run(term, term_id, api, key, pdf_file=None, dry=False):
     """one update; returns a short summary, raises UpdateError when nothing was uploaded because of a problem"""
     term, term_id, api = term.strip(), str(term_id).strip(), api.strip().rstrip('/')
@@ -235,8 +317,10 @@ def run(term, term_id, api, key, pdf_file=None, dry=False):
         log('No change')
         return 'no change'
     at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
-    # term, at and hash first: the Worker reads them from the start of the text
-    body = '{"term":' + json.dumps(term) + ',"at":"' + at + '","hash":"' + digest + '",' + core[1:]
+    ch = changes(live, data, at)
+    # term, at and hash first: the Worker reads them from the start of the text; the changes list last
+    body = ('{"term":' + json.dumps(term) + ',"at":"' + at + '","hash":"' + digest + '",' + core[1:-1] +
+            ',"ch":' + json.dumps(ch, ensure_ascii=False, separators=(',', ':')) + '}')
     summary = 'first upload'
     if live:
         old = {(s[2], s[3]): s for s in live['s']}
@@ -246,6 +330,7 @@ def run(term, term_id, api, key, pdf_file=None, dry=False):
         summary = (f'{len(new.keys() - old.keys())} new sections, {len(old.keys() - new.keys())} removed, '
                    f'{seats} with new seat numbers, {other} with other changes')
         log('Changes:', summary)
+        log(f'{sum(1 for c in ch if c[0] == at)} schedule changes listed for students, {len(ch)} in the list')
     if dry:
         log(f'Dry run: {len(body) // 1024} KB, nothing uploaded')
         return 'dry run: ' + summary
