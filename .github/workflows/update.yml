@@ -4,6 +4,11 @@ name: Update courses
 
 on:
   workflow_dispatch:
+    inputs:
+      since:
+        description: 'Optional, once: address of an older db/ copy (e.g. https://zhassur57.github.io/nu/db/spring2027.js) to list in "What changed" everything that changed since it'
+        required: false
+        default: ''
 
 # one run at a time; a run that starts while another is going waits for it
 concurrency:
@@ -30,3 +35,4 @@ jobs:
           TERM_ID: ${{ vars.TERM_ID }}
           API_URL: ${{ vars.API_URL }}
           UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+          SINCE: ${{ inputs.since }}
