@@ -27,7 +27,7 @@ PDF_URL = 'https://registrar.nu.edu.kz/registrar_downloads/json?method=printDocu
 DAY = {'M': 0, 'T': 1, 'W': 2, 'R': 3, 'F': 4, 'S': 5}
 MAX_BAD_ROWS = 0.02    # refuse when more than 2% of course rows are unreadable
 MIN_KEEP = 0.8         # refuse when fewer than 80% of the live sections would remain
-KEEP_DAYS = 14         # schedule changes stay in the "What changed" list this long
+KEEP_DAYS = 7          # schedule changes stay in the "What changed" list this long (a week)
 MAX_CHANGES = 300      # and the list holds at most this many
 UA = 'nu-planner-updater'
 
