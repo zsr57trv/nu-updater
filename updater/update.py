@@ -29,6 +29,7 @@ MAX_BAD_ROWS = 0.02    # refuse when more than 2% of course rows are unreadable
 MIN_KEEP = 0.8         # refuse when fewer than 80% of the live sections would remain
 KEEP_DAYS = 7          # schedule changes stay in the "What changed" list this long (a week)
 MAX_CHANGES = 300      # and the list holds at most this many
+MAX_RUN_CHANGES = 200  # more changed sections than this in one run is a change in how the PDF is written, not news
 UA = 'nu-planner-updater'
 
 
@@ -215,6 +216,12 @@ class Builder:
         return {'p': P, 's': S}
 
 
+def same_people(a, b):
+    """the same professors, however the names are written ("Bigozhin, Ulan" = "Ulan Bigozhin"): the same words"""
+    words = lambda L: sorted(w for n in L or [] for w in re.split(r'[\s,]+', str(n).lower()) if w)
+    return words(a) == words(b)
+
+
 def changes(live, data, at):
     """What changed for students since the live data, merged into the live list ("ch"), newest first.
     One entry: [time, code, section, kind, before, after], kind one of
@@ -243,11 +250,15 @@ def changes(live, data, at):
             found.append([k[0], k[1], 'time', a['m'], b['m']])
         elif a['r'] != b['r']:
             found.append([k[0], k[1], 'room', ', '.join(a['r']), ', '.join(b['r'])])
-        if [n.lower() for n in a['p']] != [n.lower() for n in b['p']]:
+        if not same_people(a['p'], b['p']):
             found.append([k[0], k[1], 'prof', a['p'], b['p']])
     cutoff = datetime.datetime.fromisoformat(at.replace('Z', '+00:00')) - datetime.timedelta(days=KEEP_DAYS)
     keep = [c for c in live.get('ch') or []
-            if isinstance(c, list) and len(c) == 6 and datetime.datetime.fromisoformat(c[0].replace('Z', '+00:00')) >= cutoff]
+            if isinstance(c, list) and len(c) == 6 and datetime.datetime.fromisoformat(c[0].replace('Z', '+00:00')) >= cutoff
+            and not (c[3] == 'prof' and same_people(c[4], c[5]))]
+    if len({(c[0], c[1]) for c in found}) > MAX_RUN_CHANGES:
+        log(f'{len(found)} changes at once: the PDF is probably written differently now, so they are not listed for students')
+        found = []
     out = []
     for code, sec, kind, before, after in sorted(found, key=lambda c: (c[0], c[1], c[2])):
         # the same thing changed again: one entry from the first "before" to the latest "after"
