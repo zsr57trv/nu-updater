@@ -1,0 +1,32 @@
+# Reads the Registrar's schedule and updates the live course data.
+# Started by the Cloudflare Worker every 20 minutes from 08:00 to 18:00 (Kazakhstan time); can also be run by hand.
+name: Update courses
+
+on:
+  workflow_dispatch:
+
+# one run at a time; a run that starts while another is going waits for it
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python updater/update.py
+        env:
+          TERM_NAME: ${{ vars.TERM_NAME }}
+          TERM_ID: ${{ vars.TERM_ID }}
+          API_URL: ${{ vars.API_URL }}
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
