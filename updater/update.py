@@ -10,13 +10,15 @@ Steps:
 
 Settings come from environment variables (the workflow passes the repo's Actions variables and secret):
   TERM_NAME="Spring 2027" TERM_ID=826 API_URL=https://... UPDATE_KEY=... python updater/update.py
-  add PDF_FILE=<saved.pdf> to read a saved PDF, DRY_RUN=1 to upload nothing
+  add PDF_FILE=<saved.pdf> to read a saved PDF, DRY_RUN=1 to upload nothing,
+  and SINCE=<address or file of a db/ copy, e.g. https://.../db/spring2027.js> to also list for students, once,
+  what changed since that copy (the workflow's "since" box when it is run by hand)
 
 Section layout (the site's db/ files):
  [school, level, code, section, title, US credits, ECTS, start date, end date, enrolled, capacity,
   [professor indexes into p], [[days], start, end, room] meetings..., note]
  - a section listed on several rows (same code, section and dates) is one section with all its meetings;
-   a continuation row (only days and time) belongs to the row above, with an empty room
+   a continuation row (only days and time) belongs to the row above, in its room
  - days M T W R F S -> 0..5; times in minutes from midnight; room without its " - cap:N"
  - meetings sorted by first day, then start time; no meeting at all -> note "Online/Distant"
 """
@@ -360,7 +362,20 @@ def changes(live, data, at):
     return (out + keep)[:MAX_CHANGES]
 
 
-def run(term, term_id, api, key, pdf_file=None, dry=False):
+def read_copy(where):
+    """a semester saved as a site db/ file (TERMS["..."]={...};), from an address or a file"""
+    if re.match(r'https?://', where):
+        text = http(where, timeout=30)[1].decode('utf-8')
+    else:
+        text = open(where, encoding='utf-8').read()
+    start = text.index('=', text.index('TERMS[')) + 1
+    data = json.loads(text[start:text.rindex(';')].strip())
+    if not isinstance(data.get('p'), list) or not isinstance(data.get('s'), list):
+        raise ValueError('not a semester file')
+    return data
+
+
+def run(term, term_id, api, key, pdf_file=None, dry=False, since=None):
     """one update; returns a short summary, raises UpdateError when nothing was uploaded because of a problem"""
     term, term_id, api = term.strip(), str(term_id).strip(), api.strip().rstrip('/')
     if not term or not term_id or not api or (not key and not dry):
@@ -404,11 +419,22 @@ def run(term, term_id, api, key, pdf_file=None, dry=False):
 
     core = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
     digest = hashlib.sha256(core.encode()).hexdigest()
-    if live and live.get('hash') == digest:
+    base = None
+    if since:
+        try:
+            base = read_copy(since)
+            log(f'Also listing what changed since {since} ({len(base["s"])} sections)')
+        except Exception as e:
+            raise UpdateError(f'Could not read the copy to compare with ({since}): {e}')
+    if live and live.get('hash') == digest and base is None:
         log('No change')
         return 'no change'
     at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
-    ch = changes(live, data, at)
+    if base is None:
+        ch = changes(live, data, at)
+    else:
+        # compared with the older copy instead (it includes what changed since the live data), keeping the list
+        ch = changes({'p': base['p'], 's': base['s'], 'ch': (live or {}).get('ch') or []}, data, at)
     # term, at and hash first: the Worker reads them from the start of the text; the changes list last
     body = ('{"term":' + json.dumps(term) + ',"at":"' + at + '","hash":"' + digest + '",' + core[1:-1] +
             ',"ch":' + json.dumps(ch, ensure_ascii=False, separators=(',', ':')) + '}')
@@ -438,6 +464,7 @@ if __name__ == '__main__':
     import sys
     try:
         run(os.environ.get('TERM_NAME', ''), os.environ.get('TERM_ID', ''), os.environ.get('API_URL', ''),
-            os.environ.get('UPDATE_KEY', ''), os.environ.get('PDF_FILE') or None, os.environ.get('DRY_RUN') == '1')
+            os.environ.get('UPDATE_KEY', ''), os.environ.get('PDF_FILE') or None, os.environ.get('DRY_RUN') == '1',
+            os.environ.get('SINCE', '').strip() or None)
     except UpdateError as e:
         sys.exit(str(e))
