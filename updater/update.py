@@ -25,6 +25,7 @@ import pdfplumber
 
 PDF_URL = 'https://registrar.nu.edu.kz/registrar_downloads/json?method=printDocument&name=school_schedule_by_term&termid={}'
 DAY = {'M': 0, 'T': 1, 'W': 2, 'R': 3, 'F': 4, 'S': 5}
+SCHOOLS = {'SSH', 'SoE', 'SCAI', 'GSB', 'GSE', 'GSPP', 'SoM', 'CPS'}   # any other school code becomes "Other"
 MAX_BAD_ROWS = 0.02    # refuse when more than 2% of course rows are unreadable
 MIN_KEEP = 0.8         # refuse when fewer than 80% of the live sections would remain
 KEEP_DAYS = 7          # schedule changes stay in the "What changed" list this long (a week)
@@ -231,13 +232,16 @@ class Builder:
                 self.lex.update(self.last_first(L))
 
     def profs(self, text):
-        """the professors of one cell, as "First Last", spelled as the live data has them when it knows them"""
-        return [n if n in self.names else self.lower.get(n.lower(), n) for n in self.read_names(text)]
+        """the professors of one cell, as "First Last", spelled as the live data has them when it knows them;
+        a name the PDF writes in lower case gets capitals ("yingqiu Xie" -> "Yingqiu Xie")"""
+        cap = lambda n: ' '.join(w[:1].upper() + w[1:] if w.islower() and w not in self.PARTICLES else w for w in n.split())
+        return [n if n in self.names else self.lower.get(n.lower(), cap(n)) for n in self.read_names(text)]
 
     @staticmethod
     def room(text):
         r = re.sub(r'\s+', ' ', text.replace('\n', ' ')).strip()
-        return re.sub(r'\s*-\s*cap:\s*\d+\s*$', '', r).strip()
+        r = re.sub(r'\s*-\s*cap:\s*\d+\s*$', '', r).strip()
+        return '' if r.lower() in ('online', 'tba') else r   # no room
 
     @staticmethod
     def minutes(t):
@@ -246,7 +250,8 @@ class Builder:
 
     def meeting(self, days, time, room):
         a, b = time.split('-')
-        return [[DAY[d] for d in days.split()], self.minutes(a.strip()), self.minutes(b.strip()), room]
+        # each day once (the PDF sometimes repeats them: "T T T T")
+        return [sorted({DAY[d] for d in days.split()}), self.minutes(a.strip()), self.minutes(b.strip()), room]
 
     def build(self, rows):
         P, PI, S, by, last = [], {}, [], {}, None
@@ -255,14 +260,15 @@ class Builder:
             cs = [x.strip() for x in c]
             online = 'Online' in cs[10] or 'Online' in cs[9]
             if not cs[0]:
+                # a continuation row adds a meeting in the same room as the row above it
                 if last is not None and not online:
-                    last[12].append(self.meeting(cs[9], cs[10], ''))
+                    last[12].append(self.meeting(cs[9], cs[10], last[12][-1][3] if last[12] else ''))
                 continue
             code = self.code(c[2])
             key = (code, cs[3], cs[7], cs[8])
             s = by.get(key)
             if s is None:
-                s = [cs[0], self.code(c[1]), code, cs[3], self.title(code, c[4]), cs[5], cs[6], cs[7], cs[8],
+                s = [cs[0] if cs[0] in SCHOOLS else 'Other', self.code(c[1]), code, cs[3], self.title(code, c[4]), cs[5], cs[6], cs[7], cs[8],
                      int(cs[11]), int(cs[12]), [], [], '']
                 by[key] = s
                 S.append(s)
@@ -276,6 +282,13 @@ class Builder:
                 s[12].append(self.meeting(cs[9], cs[10], self.room(c[14])))
             last = s
         for s in S:
+            # the same meeting listed twice (on two rows) is kept once, with its room when one row has it
+            M = {}
+            for m in s[12]:
+                k = (tuple(m[0]), m[1], m[2])
+                if k not in M or not M[k][3]:
+                    M[k] = m
+            s[12] = list(M.values())
             s[12].sort(key=lambda m: (m[0][0], m[1]))
             s[13] = '' if s[12] else 'Online/Distant'
         return {'p': P, 's': S}
@@ -299,7 +312,9 @@ def changes(live, data, at):
     if not live:
         return []
     def view(s, P):
-        return {'t': [[m[0], m[1], m[2]] for m in s[12]], 'r': sorted({m[3] for m in s[12] if m[3]}),
+        # read the same way however an older updater wrote it: days once, each meeting once, "online" = no room
+        return {'t': sorted({(tuple(sorted(set(m[0]))), m[1], m[2]) for m in s[12]}),
+                'r': sorted({m[3] for m in s[12] if m[3] and m[3].lower() not in ('online', 'tba')}),
                 'p': sorted(P[i] for i in s[11]), 'm': s[12]}
     key = lambda s: (s[2], s[3], s[7], s[8])
     old = {key(s): view(s, live['p']) for s in live['s']}
