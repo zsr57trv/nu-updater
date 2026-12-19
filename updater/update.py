@@ -123,6 +123,7 @@ class Builder:
         self.names = set(known_names)
         self.lower = {n.lower(): n for n in known_names}
         self.titles = known_titles
+        self.lex = set()
 
     @staticmethod
     def join_lines(text):
@@ -143,32 +144,95 @@ class Builder:
             return k
         return t
 
-    def profs(self, text):
-        """comma separated; a wrapped line starting in lower case continues the word before it (Nurmukhanbeto|va)"""
-        s = ''
-        for l in [l.strip() for l in text.split('\n') if l.strip()]:
-            if not s:
-                s = l
-            elif s.endswith(','):
-                s += ' ' + l
-            elif re.search(r'\w-$', s):
-                s += l
-            elif l[0].islower():
-                spaced = (s + ' ' + l).split(',')[-1].strip()
-                joined = (s + l).split(',')[-1].strip()
-                if spaced in self.names or spaced.lower() in self.lower:
-                    s += ' ' + l
-                elif joined in self.names or len(l.split()[0]) <= 3:
-                    s += l
-                else:
-                    s += ' ' + l
+    # The Registrar writes professors in three ways, and a cell can hold several people:
+    #   "First Last"                         one person, no comma
+    #   "Last, First" on each person's line  "Bigozhin, Ulan" / "Ghosh, Anjan\nBakytzhanova,\nAziza"
+    #   "First Last, First Last"             a list wrapped at the column edge: "Tom Vinaimont,\nAziza\nBakytzhanova"
+    # Every name comes out as "First Last". TBA is written "TBA TBA" or "TBA, TBA": both become "TBA TBA".
+    PARTICLES = {'den', 'van', 'von', 'de', 'da', 'di', 'del', 'der', 'du', 'le', 'la', 'dos', 'das'}
+
+    @staticmethod
+    def name_lines(text):
+        """the cell's lines with wraps undone: ", Aliya" under "Nurmukhanbetova", "Campbell-" + "Thomson",
+        and a short lower-case piece that ends the word above it ("Nurmukhanbeto" + "va")"""
+        L = []
+        for l in [x.strip() for x in text.split('\n') if x.strip()]:
+            if L and l.startswith(','):
+                rest = l[1:].strip()
+                L[-1] = L[-1] + ',' + (' ' + rest if rest else '')
+            elif L and re.search(r'\w-$', L[-1]):
+                L[-1] += l
+            elif L and l[0].islower() and not L[-1].endswith(',') and len(l.split()[0]) <= 3:
+                L[-1] += l
             else:
-                s += ' ' + l
-        out = []
-        for n in [re.sub(r'\s+', ' ', x).strip() for x in s.split(',')]:
-            if n:
-                out.append(n if n in self.names else self.lower.get(n.lower(), n))
-        return out
+                L.append(l)
+        return L
+
+    @staticmethod
+    def last_first(L):
+        """read as "Last, First": a person starts on each line with a comma; lines without one continue it"""
+        out, cur, carry = [], None, ''
+        for l in L:
+            if ',' in l:
+                if cur is not None:
+                    out.append(cur)
+                cur, carry = (carry + ' ' + l).strip(), ''
+            elif cur is None:
+                carry = (carry + ' ' + l).strip()
+            else:
+                cur += ' ' + l
+        if cur is not None:
+            out.append(cur)
+        names = []
+        for g in out:
+            last, first = g.split(',', 1)
+            names.append(re.sub(r'\s+', ' ', (first.strip() + ' ' + last.strip()).strip()))
+        if carry:
+            names.append(carry)
+        return names
+
+    @staticmethod
+    def comma_list(L):
+        """read as "First Last, First Last" """
+        return [re.sub(r'\s+', ' ', p).strip() for p in ' '.join(L).split(',') if p.strip()]
+
+    def read_names(self, text):
+        L = self.name_lines(text)
+        whole = re.sub(r'\s+', ' ', ' '.join(L)).strip()
+        if not whole:
+            return []
+        if re.fullmatch(r'TBA,? ?TBA|TBA', whole):
+            return ['TBA TBA']
+        if ',' not in whole:
+            return [whole]
+        listed, lf = self.comma_list(L), self.last_first(L)
+        # a piece of one word can't be a whole name, and "Den Brok" is a surname: then it is "Last, First"
+        if any(len(p.split()) < 2 or p.split()[0].lower() in self.PARTICLES for p in listed):
+            return lf
+        # both readings are possible: take the one whose names this PDF writes elsewhere in a way that can be
+        # read only one way, then the one the live data knows; else the list (the usual case)
+        for known in (lambda n: n in self.lex, lambda n: n in self.names or n.lower() in self.lower):
+            a, b = sum(map(known, lf)), sum(map(known, listed))
+            if a != b:
+                return lf if a > b else listed
+        return listed
+
+    def learn(self, rows):
+        """names that can be read only one way, to decide the cells that can be read two ways"""
+        self.lex = set()
+        for c in rows:
+            if len(c) < 14 or not c[0].strip():
+                continue
+            L = self.name_lines(c[13])
+            whole = re.sub(r'\s+', ' ', ' '.join(L)).strip()
+            if whole and ',' not in whole:
+                self.lex.add(whole)
+            elif whole and any(len(p.split()) < 2 for p in self.comma_list(L)):
+                self.lex.update(self.last_first(L))
+
+    def profs(self, text):
+        """the professors of one cell, as "First Last", spelled as the live data has them when it knows them"""
+        return [n if n in self.names else self.lower.get(n.lower(), n) for n in self.read_names(text)]
 
     @staticmethod
     def room(text):
@@ -186,6 +250,7 @@ class Builder:
 
     def build(self, rows):
         P, PI, S, by, last = [], {}, [], {}, None
+        self.learn(rows)
         for c in rows:
             cs = [x.strip() for x in c]
             online = 'Online' in cs[10] or 'Online' in cs[9]
@@ -218,7 +283,7 @@ class Builder:
 
 def same_people(a, b):
     """the same professors, however the names are written ("Bigozhin, Ulan" = "Ulan Bigozhin"): the same words"""
-    words = lambda L: sorted(w for n in L or [] for w in re.split(r'[\s,]+', str(n).lower()) if w)
+    words = lambda L: {w for n in L or [] for w in re.split(r'[\s,]+', str(n).lower()) if w}
     return words(a) == words(b)
 
 
