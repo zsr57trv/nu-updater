@@ -1,0 +1,267 @@
+"""NU Planner updater: Registrar PDF -> current semester data -> Cloudflare Worker (KV).
+Run by GitHub Actions (.github/workflows/update.yml), started by the Cloudflare Worker every 20 minutes from 08:00 to 18:00.
+
+Steps:
+ 1. download the Registrar's "schedule by term" PDF (TERM_ID)
+ 2. read its table rows (pdfplumber) and check every row has the expected shape
+ 3. build the semester in the site's layout {p, s} (same rules as the site's db/ files)
+ 4. compare with the live data: stop if nothing changed, refuse if it looks broken
+ 5. upload to the Worker
+
+Settings come from environment variables (the workflow passes the repo's Actions variables and secret):
+  TERM_NAME="Spring 2027" TERM_ID=826 API_URL=https://... UPDATE_KEY=... python updater/update.py
+  add PDF_FILE=<saved.pdf> to read a saved PDF, DRY_RUN=1 to upload nothing
+
+Section layout (the site's db/ files):
+ [school, level, code, section, title, US credits, ECTS, start date, end date, enrolled, capacity,
+  [professor indexes into p], [[days], start, end, room] meetings..., note]
+ - a section listed on several rows (same code, section and dates) is one section with all its meetings;
+   a continuation row (only days and time) belongs to the row above, with an empty room
+ - days M T W R F S -> 0..5; times in minutes from midnight; room without its " - cap:N"
+ - meetings sorted by first day, then start time; no meeting at all -> note "Online/Distant"
+"""
+import io, os, re, json, hashlib, datetime, urllib.request, urllib.error
+import pdfplumber
+
+PDF_URL = 'https://registrar.nu.edu.kz/registrar_downloads/json?method=printDocument&name=school_schedule_by_term&termid={}'
+DAY = {'M': 0, 'T': 1, 'W': 2, 'R': 3, 'F': 4, 'S': 5}
+MAX_BAD_ROWS = 0.02    # refuse when more than 2% of course rows are unreadable
+MIN_KEEP = 0.8         # refuse when fewer than 80% of the live sections would remain
+UA = 'nu-planner-updater'
+
+
+class UpdateError(Exception):
+    """the data was not updated, and why"""
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def http(url, data=None, headers=None, timeout=90):
+    req = urllib.request.Request(url, data=data, headers={'User-Agent': UA, **(headers or {})}, method='POST' if data is not None else 'GET')
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.status, r.read()
+
+
+# ---------- 1. the PDF ----------
+def get_pdf(term_id, pdf_file=None):
+    """the PDF as a file-like object"""
+    if pdf_file:
+        return open(pdf_file, 'rb')
+    last = None
+    for attempt in range(3):
+        try:
+            status, body = http(PDF_URL.format(term_id), timeout=120)
+            if body[:5] == b'%PDF-':
+                log(f'PDF downloaded: {len(body) // 1024} KB')
+                return io.BytesIO(body)
+            last = f'not a PDF: {body[:120]!r}'
+        except Exception as e:
+            last = e
+        log(f'Download attempt {attempt + 1} failed: {last}')
+    raise UpdateError(f'Could not download the schedule PDF ({last})')
+
+
+# ---------- 2. table rows ----------
+def read_rows(pdf_file):
+    rows, title = [], ''
+    with pdfplumber.open(pdf_file) as pdf:
+        title = ((pdf.pages[0].extract_text() or '').split('\n') or [''])[0].strip()
+        for page in pdf.pages:
+            for t in page.extract_tables():
+                for r in t:
+                    r = [(c or '') for c in r]
+                    if len(r) != 15 or r[0].strip() == 'School':
+                        continue
+                    rows.append(r)
+    return title, rows
+
+
+def row_ok(c):
+    cs = [x.strip() for x in c]
+    online = 'Online' in cs[10] or 'Online' in cs[9]
+    if not cs[0]:   # continuation row: days and time only
+        return online or (re.fullmatch(r'([MTWRFS]\s*)+', cs[9]) and re.fullmatch(r'\d\d:\d\d [AP]M-\d\d:\d\d [AP]M', cs[10]))
+    return (re.fullmatch(r'\d+', cs[11]) and re.fullmatch(r'\d+', cs[12]) and re.fullmatch(r'\d+\.\d', cs[5])
+            and re.fullmatch(r'\d+', cs[6]) and re.fullmatch(r'\d\d-[A-Z]{3}-\d\d', cs[7]) and re.fullmatch(r'\d\d-[A-Z]{3}-\d\d', cs[8])
+            and (online or (re.fullmatch(r'([MTWRFS]\s*)+', cs[9]) and re.fullmatch(r'\d\d:\d\d [AP]M-\d\d:\d\d [AP]M', cs[10]))))
+
+
+# ---------- 3. the semester ----------
+class Builder:
+    def __init__(self, known_names, known_titles):
+        self.names = set(known_names)
+        self.lower = {n.lower(): n for n in known_names}
+        self.titles = known_titles
+
+    @staticmethod
+    def join_lines(text):
+        """wrapped lines joined with spaces; a line ending in letter + '-' continues without one"""
+        out = ''
+        for l in [l.strip() for l in text.split('\n') if l.strip()]:
+            out = l if not out else (out + l if re.search(r'\w-$', out) else out + ' ' + l)
+        return re.sub(r'\s+', ' ', out).strip()
+
+    @staticmethod
+    def code(text):
+        return re.sub(r'\s+', ' ', text.replace('\n', ' ')).strip()
+
+    def title(self, code, text):
+        t = self.join_lines(text)
+        k = self.titles.get(code)
+        if k and k != t and not re.search(r'\w- \w', k) and re.sub(r'[\s-]', '', k).lower() == re.sub(r'[\s-]', '', t).lower():
+            return k
+        return t
+
+    def profs(self, text):
+        """comma separated; a wrapped line starting in lower case continues the word before it (Nurmukhanbeto|va)"""
+        s = ''
+        for l in [l.strip() for l in text.split('\n') if l.strip()]:
+            if not s:
+                s = l
+            elif s.endswith(','):
+                s += ' ' + l
+            elif re.search(r'\w-$', s):
+                s += l
+            elif l[0].islower():
+                spaced = (s + ' ' + l).split(',')[-1].strip()
+                joined = (s + l).split(',')[-1].strip()
+                if spaced in self.names or spaced.lower() in self.lower:
+                    s += ' ' + l
+                elif joined in self.names or len(l.split()[0]) <= 3:
+                    s += l
+                else:
+                    s += ' ' + l
+            else:
+                s += ' ' + l
+        out = []
+        for n in [re.sub(r'\s+', ' ', x).strip() for x in s.split(',')]:
+            if n:
+                out.append(n if n in self.names else self.lower.get(n.lower(), n))
+        return out
+
+    @staticmethod
+    def room(text):
+        r = re.sub(r'\s+', ' ', text.replace('\n', ' ')).strip()
+        return re.sub(r'\s*-\s*cap:\s*\d+\s*$', '', r).strip()
+
+    @staticmethod
+    def minutes(t):
+        h, m, ap = re.fullmatch(r'(\d\d):(\d\d) ([AP]M)', t).groups()
+        return (int(h) % 12 + (12 if ap == 'PM' else 0)) * 60 + int(m)
+
+    def meeting(self, days, time, room):
+        a, b = time.split('-')
+        return [[DAY[d] for d in days.split()], self.minutes(a.strip()), self.minutes(b.strip()), room]
+
+    def build(self, rows):
+        P, PI, S, by, last = [], {}, [], {}, None
+        for c in rows:
+            cs = [x.strip() for x in c]
+            online = 'Online' in cs[10] or 'Online' in cs[9]
+            if not cs[0]:
+                if last is not None and not online:
+                    last[12].append(self.meeting(cs[9], cs[10], ''))
+                continue
+            code = self.code(c[2])
+            key = (code, cs[3], cs[7], cs[8])
+            s = by.get(key)
+            if s is None:
+                s = [cs[0], self.code(c[1]), code, cs[3], self.title(code, c[4]), cs[5], cs[6], cs[7], cs[8],
+                     int(cs[11]), int(cs[12]), [], [], '']
+                by[key] = s
+                S.append(s)
+            for n in self.profs(c[13]):
+                if n not in PI:
+                    PI[n] = len(P)
+                    P.append(n)
+                if PI[n] not in s[11]:
+                    s[11].append(PI[n])
+            if not online:
+                s[12].append(self.meeting(cs[9], cs[10], self.room(c[14])))
+            last = s
+        for s in S:
+            s[12].sort(key=lambda m: (m[0][0], m[1]))
+            s[13] = '' if s[12] else 'Online/Distant'
+        return {'p': P, 's': S}
+
+
+def run(term, term_id, api, key, pdf_file=None, dry=False):
+    """one update; returns a short summary, raises UpdateError when nothing was uploaded because of a problem"""
+    term, term_id, api = term.strip(), str(term_id).strip(), api.strip().rstrip('/')
+    if not term or not term_id or not api or (not key and not dry):
+        raise UpdateError('Set TERM_NAME, TERM_ID, API_URL and UPDATE_KEY')
+
+    # the live data: what we compare with, and the spelling of names and titles to keep
+    live = None
+    try:
+        status, body = http(api + '/api/courses', timeout=30)
+        live = json.loads(body)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise UpdateError(f'Could not read the live data: {e}')
+        log('No live data yet: this will be the first upload')
+    except Exception as e:
+        raise UpdateError(f'Could not read the live data: {e}')
+    if live and live.get('term') != term:
+        log(f'Live data is for {live.get("term")}; starting {term} fresh')
+        live = None
+
+    title, rows = read_rows(get_pdf(term_id, pdf_file))
+    if title != term:
+        raise UpdateError(f'The PDF is for "{title}", not "{term}": check TERM_ID and TERM_NAME')
+    bad = [r for r in rows if not row_ok(r)]
+    course_rows = sum(1 for r in rows if r[0].strip())
+    log(f'{len(rows)} rows ({course_rows} course rows), {len(bad)} unreadable')
+    for r in bad[:10]:
+        log('  unreadable:', [x.replace('\n', ' ') for x in r])
+    if course_rows < 100:
+        raise UpdateError('Too few rows: the PDF looks empty or cut off')
+    if len(bad) > MAX_BAD_ROWS * course_rows:
+        raise UpdateError('Too many unreadable rows: not updating')
+    rows = [r for r in rows if row_ok(r)]
+
+    known_names = live['p'] if live else []
+    known_titles = {s[2]: s[4] for s in live['s']} if live else {}
+    data = Builder(known_names, known_titles).build(rows)
+    log(f'{term}: {len(data["s"])} sections, {len(data["p"])} professors, {len({s[2] for s in data["s"]})} courses')
+    if live and len(data['s']) < MIN_KEEP * len(live['s']):
+        raise UpdateError(f'Only {len(data["s"])} sections against {len(live["s"])} live: looks broken, not updating')
+
+    core = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
+    digest = hashlib.sha256(core.encode()).hexdigest()
+    if live and live.get('hash') == digest:
+        log('No change')
+        return 'no change'
+    at = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
+    # term, at and hash first: the Worker reads them from the start of the text
+    body = '{"term":' + json.dumps(term) + ',"at":"' + at + '","hash":"' + digest + '",' + core[1:]
+    summary = 'first upload'
+    if live:
+        old = {(s[2], s[3]): s for s in live['s']}
+        new = {(s[2], s[3]): s for s in data['s']}
+        seats = sum(1 for k in new if k in old and new[k][9:11] != old[k][9:11])
+        other = sum(1 for k in new if k in old and new[k][:9] + new[k][11:] != old[k][:9] + old[k][11:])
+        summary = (f'{len(new.keys() - old.keys())} new sections, {len(old.keys() - new.keys())} removed, '
+                   f'{seats} with new seat numbers, {other} with other changes')
+        log('Changes:', summary)
+    if dry:
+        log(f'Dry run: {len(body) // 1024} KB, nothing uploaded')
+        return 'dry run: ' + summary
+    try:
+        status, resp = http(api + '/api/update', data=body.encode(), timeout=60,
+                            headers={'Authorization': 'Bearer ' + key, 'X-Hash': digest, 'Content-Type': 'application/json'})
+    except urllib.error.HTTPError as e:
+        raise UpdateError(f'The Worker refused the upload: {e.code} {e.read()[:200]!r}')
+    log('Uploaded:', resp.decode()[:200])
+    return 'uploaded: ' + summary
+
+
+if __name__ == '__main__':
+    import sys
+    try:
+        run(os.environ.get('TERM_NAME', ''), os.environ.get('TERM_ID', ''), os.environ.get('API_URL', ''),
+            os.environ.get('UPDATE_KEY', ''), os.environ.get('PDF_FILE') or None, os.environ.get('DRY_RUN') == '1')
+    except UpdateError as e:
+        sys.exit(str(e))
